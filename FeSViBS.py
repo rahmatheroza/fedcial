@@ -3,11 +3,11 @@ import numpy as np
 import models 
 import random
 from dataset import skinCancer, bloodmnisit, isic2019, other
-from utils import weight_dec_global, weight_vec
+from utils import weight_dec_global, weight_vec, calculate_statistics_lab
 import argparse 
 import torch as torch
 from torch import nn
-
+import math
 
 
 
@@ -60,13 +60,27 @@ def fesvibs(args):
 
     elif args.dataset_name == 'other': 
         num_classes = args.num_classes
-        DATALOADERS, test_loaders, _, _, _, test_loader = other(input_size= args.input_size, batch_size = args.batch_size, root_dir=args.root_dir, csv_file_path=args.csv_file_path, num_workers=args.num_workers, num_clients = args.num_clients)
+        DATALOADERS, test_loaders, _, _, _, test_loader = other(input_size= args.input_size, batch_size = args.batch_size, root_dir=args.root_dir, csv_file_path=args.csv_file_path, num_workers=args.num_workers, num_clients = args.num_clients, noaugmentation = args.noaugmentation)
         num_channels = 3
 
     criterion = nn.CrossEntropyLoss()
 
+    # compute statistic
+    # client_rgb_stats = calculate_statistics_lab(DATALOADERS)
+    # print(f'client_rgb_stats:{client_rgb_stats}')
+
+    # FITZPATRICK_LAB_DUMMY = {
+    #     0: (234, 130, 136),
+    #     1: (217, 133, 138),
+    #     2: (199, 136, 143),
+    #     3: (179, 143, 153),
+    #     4: (160, 148, 163),
+    #     5: (140, 153, 173)
+    # }
+    # print(f'FITZPATRICK_LAB_DUMMY:{FITZPATRICK_LAB_DUMMY}')
+
     fesvibs_network = models.FeSVBiS(
-            ViT_name= args.model_name, num_classes= num_classes, alpha = args.alpha, device = device, segmentation = args.segmentation,
+            ViT_name= args.model_name, num_classes= num_classes, alpha = args.alpha, device = device, segmentation = args.segmentation, prop_type = args.prop_type,
             num_clients = args.num_clients, in_channels = num_channels,
             ViT_pretrained= args.pretrained,
             initial_block= args.initial_block, final_block= args.final_block,
@@ -97,6 +111,8 @@ def fesvibs(args):
     for r in range(args.Epochs):
         print(f"Round {r+1} / {args.Epochs}")
         agg_weights = None
+        if args.prop_type == 'dann' or args.prop_type == 'fedcial':
+            Split.network.alpha = 2 / (1 + math.exp(-10 * (r / args.Epochs))) - 1
         for client_i in range(args.num_clients):
             weight_dict = Split.train_round(client_i)
             if client_i == 0: 
@@ -123,18 +139,38 @@ def fesvibs(args):
                 print('========================== \t \t Federation \t \t ==========================')
                 tails_weights = []
                 head_weights = []
-                for head, tail in zip(Split.network.resnet50_clients, Split.network.mlp_clients_tail):
-                    head_weights.append(weight_vec(head).detach().cpu())
-                    tails_weights.append(weight_vec(tail).detach().cpu())
                 
-                mean_avg_tail = torch.mean(torch.stack(tails_weights), axis = 0)
-                mean_avg_head = torch.mean(torch.stack(head_weights), axis = 0)
+                if args.prop_type == 'fedcial' and args.fed_domain:
+                    domain_weights = []
+                    for head, tail, domain in zip(Split.network.resnet50_clients, Split.network.mlp_clients_tail, Split.network.domain_classifier):
+                        head_weights.append(weight_vec(head).detach().cpu())
+                        tails_weights.append(weight_vec(tail).detach().cpu())
+                        domain_weights.append(weight_vec(domain).detach().cpu())
+                    
+                    mean_avg_tail = torch.mean(torch.stack(tails_weights), axis = 0)
+                    mean_avg_head = torch.mean(torch.stack(head_weights), axis = 0)
+                    mean_avg_domain = torch.mean(torch.stack(domain_weights), axis = 0)
 
-                for i in range(args.num_clients):
-                    Split.network.mlp_clients_tail[i] = weight_dec_global(Split.network.mlp_clients_tail[i], 
-                                                                        mean_avg_tail.to(device))
-                    Split.network.resnet50_clients[i] = weight_dec_global(Split.network.resnet50_clients[i], 
-                                                                        mean_avg_head.to(device))
+                    for i in range(args.num_clients):
+                        Split.network.mlp_clients_tail[i] = weight_dec_global(Split.network.mlp_clients_tail[i], 
+                                                                            mean_avg_tail.to(device))
+                        Split.network.resnet50_clients[i] = weight_dec_global(Split.network.resnet50_clients[i], 
+                                                                            mean_avg_head.to(device))
+                        Split.network.domain_classifier[i] = weight_dec_global(Split.network.domain_classifier[i], 
+                                                                            mean_avg_domain.to(device))
+                else:
+                    for head, tail in zip(Split.network.resnet50_clients, Split.network.mlp_clients_tail):
+                        head_weights.append(weight_vec(head).detach().cpu())
+                        tails_weights.append(weight_vec(tail).detach().cpu())
+                    
+                    mean_avg_tail = torch.mean(torch.stack(tails_weights), axis = 0)
+                    mean_avg_head = torch.mean(torch.stack(head_weights), axis = 0)
+                    
+                    for i in range(args.num_clients):
+                        Split.network.mlp_clients_tail[i] = weight_dec_global(Split.network.mlp_clients_tail[i], 
+                                                                            mean_avg_tail.to(device))
+                        Split.network.resnet50_clients[i] = weight_dec_global(Split.network.resnet50_clients[i], 
+                                                                            mean_avg_head.to(device))
        
         for client_i in range(args.num_clients):
             Split.fed_eval_round(client_i)
@@ -144,6 +180,7 @@ def fesvibs(args):
         if (r+1) % args.save_every_epochs == 0 and r != 0: 
             Split.save_pickles(save_dir)
         print('============================================')
+    Split.show_report()
 
 if __name__ == "__main__":
 
@@ -176,6 +213,9 @@ if __name__ == "__main__":
     parser.add_argument('--dev_id',  type=int, default= 0, help='dev_id, default: 0')
     parser.add_argument('--save_dir', type=str, default= '.', help='Path to the directory where the model will be saved.')
     parser.add_argument('--segmentation', type=bool, default= False, help='Healthy skin segmentation with YCbCr algorithm , default: False')
+    parser.add_argument('--prop_type', type=str, choices=['dann', 'circle', 'fedcial'], default = 'fedcial', help='Type of the proposed idea')
+    parser.add_argument('--noaugmentation', type=bool, default= False, help='No data augmentation, default: False')
+    parser.add_argument('--fed_domain', type=bool, default= False, help='No domain federation, default: False')
     args = parser.parse_args()
 
     fesvibs(args)

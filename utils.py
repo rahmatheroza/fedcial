@@ -10,6 +10,7 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 
 import cv2
+from tqdm import tqdm
 
 def weight_vec(network):
     A = []
@@ -231,7 +232,7 @@ class ISIC2019(Dataset):
 
 class OTHER(Dataset): 
 
-    def __init__(self, csv_file_path, root_dir, client_id, train = True, centralized = False, input_size = 224) -> None:
+    def __init__(self, csv_file_path, root_dir, client_id, train = True, centralized = False, input_size = 224, noaugmentation = False) -> None:
         super().__init__()
         self.image_root = root_dir   
         self.train = train  
@@ -250,7 +251,7 @@ class OTHER(Dataset):
             else: 
                 self.csv = csv_file[csv_file['fold2'] == f'test_{client_id}'].reset_index()
 
-        if train:
+        if train and not noaugmentation:
             self.transform = transforms.Compose([
                 transforms.RandomRotation(10), 
                 transforms.RandomHorizontalFlip(0.5), 
@@ -258,14 +259,14 @@ class OTHER(Dataset):
                 transforms.RandomAffine(degrees = 0, shear=0.05),
                 transforms.RandomResizedCrop((input_size, input_size), scale=(0.85,1.1)),
                 transforms.ToTensor(),
-                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]) 
+                # transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]) 
             ])
             
-        elif train == False:
+        else:
            self.transform = transforms.Compose([
                     transforms.Resize((input_size, input_size)),
                     transforms.ToTensor(),
-                    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+                    # transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
                 ])
     def __len__(self):
         return self.csv.shape[0]
@@ -277,7 +278,7 @@ class OTHER(Dataset):
         img_name = os.path.join(self.image_root,
                                 self.csv['image'][idx])
         
-        sample = Image.open(img_name)
+        sample = Image.open(img_name).convert('RGB')
         target = self.csv['target'][idx]
 
         sample = self.transform(sample)
@@ -360,3 +361,37 @@ def blood_noniid(numOfAgents, data, batch_size):
     dataset_loaders = [DataLoader(dataset_agents[i], batch_size=batch_size, shuffle=True, num_workers=8) for i in range(numOfAgents)]
     
     return dataset_agents, dataset_loaders, dataset_vis
+
+def calculate_statistics_lab(CLIENTS_DATALOADERS):
+    client_lab_stats = {}
+
+    for client_i, dataloader in enumerate(CLIENTS_DATALOADERS):
+        l_sum, a_sum, b_sum = 0.0, 0.0, 0.0
+        pixel_count = 0
+
+        for data in tqdm(dataloader, desc=f"Processing client {client_i}"):
+            imgs, labels = data[0], data[1]
+
+            # Move to CPU and convert to numpy
+            imgs_np = imgs.permute(0, 2, 3, 1).cpu().numpy()  # shape: (B, H, W, C)
+            imgs_np = (imgs_np * 255).astype(np.uint8)
+            
+            for img in imgs_np:
+                # lab_img = rgb2lab(img)  # Convert to LAB
+                lab_img = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_RGB2BGR), cv2.COLOR_BGR2LAB)
+                # l, a, b = lab_img[:, :, 0], lab_img[:, :, 1], lab_img[:, :, 2]
+                l, a, b = cv2.split(lab_img)
+
+                l_sum += l.sum()
+                a_sum += a.sum()
+                b_sum += b.sum()
+
+                pixel_count += l.size  # same as a.size or b.size
+
+        # Calculate mean
+        l_mean = l_sum / pixel_count
+        a_mean = a_sum / pixel_count
+        b_mean = b_sum / pixel_count
+
+        client_lab_stats[client_i] = (l_mean, a_mean, b_mean)
+    return client_lab_stats

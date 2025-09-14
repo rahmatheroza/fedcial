@@ -7,7 +7,7 @@ import numpy as np
 
 import torch.nn as nn 
 import torch 
-from sklearn.metrics import balanced_accuracy_score
+from sklearn.metrics import balanced_accuracy_score, classification_report
 
 from dataset import blood_noniid, bloodmnisit, distribute_data
 from utils import weight_vec
@@ -17,306 +17,102 @@ from torchvision.transforms.functional import adjust_brightness, adjust_contrast
 import random
 
 import cv2
+from torch.autograd import Function
+from torch.nn import CosineSimilarity
+from pyemd import emd
 
-
-transformations = {
-    0: {'brightness': 1.4, 'contrast': 1.2, 'hue': 0.08}, 
-    1: {'brightness': 1.2, 'contrast': 1.1, 'hue': 0.06}, 
-    2: {'brightness': 1.0, 'contrast': 1.0, 'hue': 0.04}, 
-    3: {'brightness': 0.8, 'contrast': 0.8, 'hue': 0.02}, 
-    4: {'brightness': 0.7, 'contrast': 0.7, 'hue': 0.01},  
-    5: {'brightness': 0.6, 'contrast': 0.6, 'hue': 0.0},  
+_FITZPATRICK_LAB = {
+    0: (92, 2, 8),
+    1: (85, 5, 10),
+    2: (78, 8, 15),
+    3: (70, 15, 25),
+    4: (63, 20, 35),
+    5: (55, 25, 45)
 }
 
-def  transition_batch_images(batch_tensor, labels, current_transformation, target_transformations, segmentation, device):
-    """
-    Transforms a batch of images from a single current transformation to per-image target transformations.
-    
-    Args:
-        batch_tensor (torch.Tensor): Input batch of images, shape (N, C, H, W).
-        current_transformation (int): Scalar index of the current transformation (applies to all images).
-        target_transformations (torch.Tensor): Tensor of shape (N,) with target transformations for each image.
-    
-    Returns:
-        torch.Tensor: Transformed batch of images, shape (N, C, H, W).
-    """
-    # Get parameters for the current transformation
-    current_params = transformations[current_transformation]
+FITZPATRICK_LAB = {
+    0: (234, 130, 136),
+    1: (217, 133, 138),
+    2: (199, 136, 143),
+    3: (179, 143, 153),
+    4: (160, 148, 163),
+    5: (140, 153, 173)
+}
 
+
+def fitzpatrick_transfer(image, src_type, tgt_type):
     
+    
+    image = (image * 255).astype(np.uint8)
+    lab = cv2.cvtColor(cv2.cvtColor(image, cv2.COLOR_RGB2BGR), cv2.COLOR_BGR2LAB)
+    # lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+
+    # Calculate delta in LAB space
+    delta_L = np.uint8(FITZPATRICK_LAB[tgt_type][0] - FITZPATRICK_LAB[src_type][0])
+    delta_a = np.uint8(FITZPATRICK_LAB[tgt_type][1] - FITZPATRICK_LAB[src_type][1])
+    delta_b = np.uint8(FITZPATRICK_LAB[tgt_type][2] - FITZPATRICK_LAB[src_type][2])
+
+    # Apply smooth transition
+    l = cv2.addWeighted(l, 0.8, l+delta_L, 0.2, 0)
+    a = cv2.addWeighted(a, 0.7, a+delta_a, 0.3, 0)
+    b = cv2.addWeighted(b, 0.7, b+delta_b, 0.3, 0)
+    
+    return cv2.cvtColor(cv2.cvtColor(cv2.merge([l,a,b]), cv2.COLOR_LAB2BGR), cv2.COLOR_BGR2RGB)
+
+
+def process_image(batch_tensor, current_transformation, target_transformations, device):
     # Initialize a list to store transformed images
     x_new = []
     y_new = []
+
+    lower_skin = np.array([0, 48, 80], dtype="uint8")  # HSV range
+    upper_skin = np.array([20, 255, 255], dtype="uint8")
+
     
     # Process each image in the batch
     batch_size = batch_tensor.shape[0]
-    for idx, (img, target_transformation) in enumerate(zip(batch_tensor, target_transformations)):
-        if idx % 2 == 0:
-            # Get target parameters for the current image
-            target_params = transformations[int(target_transformation.item())]
-            
-            # Calculate relative adjustments
-            relative_brightness = target_params['brightness'] / current_params['brightness']
-            relative_contrast = target_params['contrast'] / current_params['contrast']
-            relative_hue = target_params['hue'] - current_params['hue']
+    for idx, (image, target_transformation) in enumerate(zip(batch_tensor, target_transformations)):
+        image = image.permute(1, 2, 0).cpu().numpy().astype('float32')
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        skin_mask = cv2.inRange(hsv, lower_skin, upper_skin)
 
-            if segmentation:
-                # Apply healthy skin segmentation
-                # print(f'shape before segmentation must be [C,H,N]: {img.shape}')
-                img = segment_skin_tensor(img, device)
-                # print(f'shape after segmentation also must be [C,H,N]: {img.shape}')
-            
-            # Apply relative adjustments
-            img = adjust_brightness(img, relative_brightness)
-            img = adjust_contrast(img, relative_contrast)
-            img = adjust_hue(img, relative_hue)
-            y_new.append(0)  # Label 0: Similar
+        # Refine mask with morphological operations
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5,5))
+        skin_mask = cv2.morphologyEx(skin_mask, cv2.MORPH_CLOSE, kernel, iterations=3)
+
+        if current_transformation <= 2:
+            tgt_type = current_transformation + 3
+            domain_label_t = torch.tensor(1).to(device)
         else:
-            # Assume labels is a list or array of batch labels
-            valid_indices = [i for i in range(batch_size) if i != idx and labels[i] != labels[idx]] # Ensure it's a different image and different label
+            tgt_type = current_transformation - 3
+            domain_label_t = torch.tensor(0).to(device)
 
-            if valid_indices:  # Ensure there's at least one valid choice
-                rand_idx = random.choice(valid_indices)
-                img = batch_tensor[rand_idx]
-                y_new.append(1)  # Label 1: Dissimilar
-            else:
-                # rand_idx = None  # Or handle the case where no valid index exists
-                print('no valid index exists.')
-                # Get target parameters for the current image
-                target_params = transformations[int(target_transformation.item())]
-                
-                # Calculate relative adjustments
-                relative_brightness = target_params['brightness'] / current_params['brightness']
-                relative_contrast = target_params['contrast'] / current_params['contrast']
-                relative_hue = target_params['hue'] - current_params['hue']
+        transformed_image = fitzpatrick_transfer(image, current_transformation, tgt_type)
 
-                if segmentation:
-                    # Apply healthy skin segmentation
-                    # print(f'shape before segmentation must be [C,H,N]: {img.shape}')
-                    img = segment_skin_tensor(img, device)
-                    # print(f'shape after segmentation also must be [C,H,N]: {img.shape}')
-                
-                # Apply relative adjustments
-                img = adjust_brightness(img, relative_brightness)
-                img = adjust_contrast(img, relative_contrast)
-                img = adjust_hue(img, relative_hue)
-                y_new.append(0)  # Label 0: Similar
-            
-        x_new.append(img)
+        # Create alpha mask for smooth edges
+        mask = cv2.GaussianBlur(skin_mask, (0,0), sigmaX=3, sigmaY=3)
+        mask = cv2.merge([mask,mask,mask]) / 255.0
+
+        # Blend transformed and original
+        image = image * (1 - mask) + transformed_image * mask
+        x_new.append(torch.from_numpy(image.astype('float32')).permute(2, 0, 1))
+        y_new.append(domain_label_t)
     
     # Stack the transformed images back into a batch
-    x_new = torch.stack(x_new)
+    x_new = torch.stack(x_new).to(device)
     y_new = torch.tensor(y_new, dtype=torch.float32)
     
     return x_new, y_new
 
-def segment_skin_tensor(image_tensor, device):
-    """
-    Apply YCbCr-based skin segmentation to a PyTorch image tensor (C, H, W).
-    Returns a masked PyTorch tensor with background removed.
-    """
-    # Convert PyTorch tensor to NumPy (C, H, W) → (H, W, C)
-    image_np = image_tensor.permute(1, 2, 0).cpu().numpy()  # Convert to (H, W, C)
-
-    # Convert from range [0, 1] or [-1, 1] to [0, 255]
-    if image_np.max() <= 1.0:
-        image_np = (image_np * 255).astype(np.uint8)
-    else:
-        image_np = image_np.astype(np.uint8)
-
-    # Ensure the image has 3 channels (RGB)
-    if image_np.shape[-1] == 1:
-        image_np = cv2.cvtColor(image_np, cv2.COLOR_GRAY2RGB)
-
-    # Split RGB channels
-    R, G, B = image_np[:, :, 0], image_np[:, :, 1], image_np[:, :, 2]
-
-    # First set of conditions in RGB space
-    mask_rgb = (R > 95) & (R > G) & (R > B) & (G > 40) & (B > 20) & (np.abs(R - G) > 15)
-
-    # Convert to YCbCr color space
-    ycbcr_image = cv2.cvtColor(image_np, cv2.COLOR_RGB2YCrCb)
-    Y, Cr, Cb = cv2.split(ycbcr_image)
-
-    # Second set of conditions in YCbCr space
-    mask_ycbcr = (Cr > 135) & \
-                 (Cr >= (0.3448 * Cb + 76.2069)) & \
-                 (Cr >= (-4.5652 * Cb + 234.5652)) & \
-                 (Cr <= (-1.15 * Cb + 301.75)) & \
-                 (Cr <= (-2.2857 * Cb + 432.85))
-
-    # Combine both masks
-    final_mask = mask_rgb & mask_ycbcr
-
-    # Create a new image where skin regions are retained
-    output_np = np.zeros_like(image_np)
-    output_np[final_mask] = image_np[final_mask]
-
-    # Convert back to PyTorch tensor (H, W, C) → (C, H, W)
-    output_tensor = torch.tensor(output_np, dtype=torch.float32).permute(2, 0, 1) / 255.0  # Normalize to [0,1]
-
-    return output_tensor.to(device)
-
-class CentralizedFashion(): 
-    def __init__(self, device, network, criterion, base_dir):
-        """
-            Class for Centralized Paradigm.    
-            args:
-                device: cuda vs cpu
-                network: ViT model
-                criterion: loss function to be used
-                base_dir: where to save metrics as pickles
-            return: 
-                None 
-        """
-        self.device = device
-        self.network = network
-        self.criterion = criterion
-        self.base_dir = base_dir
-
-    def set_optimizer(self, name, lr):
-        """
-        name: Optimizer name, e.g. Adam 
-        lr: learning rate 
-
-        """
-        if name == 'Adam':
-            self.optimizer = torch.optim.Adam(self.network.parameters(), lr = lr)
-
-    def init_logs(self):
-            """
-            A method to initialize dictionaries for the metrics
-            return : None 
-            args: None
-            """
-            self.losses  = {'train':[], 'test':[]}
-            self.balanced_accs = {'train':[], 'test':[]}
-
-    def train_round(self, train_loader):
-        """
-        Training loop. 
-
-        """
-        running_loss = 0
-        whole_labels = []
-        whole_preds = []
-        whole_probs = []
-        for imgs, labels in tqdm(train_loader): 
-            self.optimizer.zero_grad()
-            imgs, labels = imgs.to(self.device),labels.to(self.device)
-            output = self.network(imgs)
-            labels = labels.reshape(labels.shape[0])
-            loss = self.criterion(output, labels)
-            loss.backward()
-            self.optimizer.step()
-            running_loss += loss.item() 
-            _, predicted = torch.max(output, 1)
-            whole_probs.append(torch.nn.Softmax(dim = -1)(output).detach().cpu())
-            whole_labels.append(labels.detach().cpu())
-            whole_preds.append(predicted.detach().cpu())    
-        self.metrics(whole_labels, whole_preds, running_loss, len(train_loader), whole_probs, train = True)
-        
-    def eval_round(self, test_loader):
-        """
-        Evaluation loop. 
-
-        client_i: Client index.
-                
-        """
-        running_loss = 0
-        whole_labels = []
-        whole_preds = []
-        whole_probs = []
-        with torch.no_grad():
-            for imgs, labels in tqdm(test_loader): 
-                imgs, labels = imgs.to(self.device), labels.to(self.device)
-                output = self.network(imgs)
-                labels = labels.reshape(labels.shape[0])
-                loss = self.criterion(output, labels)
-                running_loss += loss.item() 
-                _, predicted = torch.max(output, 1)
-                whole_probs.append(torch.nn.Softmax(dim = -1)(output).detach().cpu())
-                whole_labels.append(labels.detach().cpu())
-                whole_preds.append(predicted.detach().cpu())    
-            self.metrics(whole_labels, whole_preds, running_loss, len(test_loader), whole_probs, train= False)
-    
-    def metrics(self, whole_labels, whole_preds, running_loss, len_loader, whole_probs, train):
-        """
-        Save metrics as pickle files and the model as .pt file.
-        
-        """
-        whole_labels = torch.cat(whole_labels)
-        whole_preds = torch.cat(whole_preds)
-        loss_epoch = running_loss/len_loader
-        balanced_acc = balanced_accuracy_score(whole_labels.detach().cpu(),whole_preds.detach().cpu())
-        if train == True:
-            eval_name = 'train'
-        else:
-            eval_name = 'test'
-
-        self.losses[eval_name].append(loss_epoch)
-        self.balanced_accs[eval_name].append(balanced_acc)
-        
-        print(f"{eval_name}:")
-        print(f"{eval_name}_loss :{loss_epoch:.3f}")
-        print(f"{eval_name}_balanced_acc :{balanced_acc:.3f}")
-
-
-    def save_pickles(self, base_dir, local= None, client_id=None): 
-        if local and client_id: 
-            with open(os.path.join(base_dir,f'loss_epoch_Client{client_id}'), 'wb') as handle:
-                pkl.dump(self.losses, handle)
-            with open(os.path.join(base_dir,f'balanced_accs{client_id}'), 'wb') as handle:
-                pkl.dump(self.balanced_accs, handle)
-        else: 
-            with open(os.path.join(base_dir,'loss_epoch'), 'wb') as handle:
-                pkl.dump(self.losses, handle)
-            with open(os.path.join(base_dir,f'balanced_accs'), 'wb') as handle:
-                pkl.dump(self.balanced_accs, handle)
-
-class SLViT(nn.Module): 
-    def __init__(
-        self, ViT_name, num_classes , num_clients=6, 
-        in_channels=3, ViT_pretrained = False,
-        diff_privacy = False, mean = 0, std = 1
-        ) -> None:
-
-        super().__init__()
-
-        self.vit = timm.create_model(
-            model_name = ViT_name,
-            pretrained = ViT_pretrained,
-            num_classes = num_classes,
-            in_chans = in_channels
-        )   
-        client_tail = MLP_cls_classes(num_classes= num_classes)
-        self.mlp_clients_tail =  nn.ModuleList([copy.deepcopy(client_tail)for i in range(num_clients)])
-        self.resnet50_clients = nn.ModuleList([copy.deepcopy(self.vit.patch_embed) for i in range(num_clients)]) 
-        
-        self.diff_privacy = diff_privacy
-        self.mean = mean 
-        self.std = std
-
-    def forward(self, x, client_idx):
-        x = self.resnet50_clients[client_idx](x)
-        if self.diff_privacy == True:
-            noise = torch.randn(size= x.shape).cuda() * self.std + self.mean
-            x = x + noise
-        x = torch.cat((self.vit.cls_token.expand(x.shape[0], -1, -1), x), dim=1)
-        x = self.vit.pos_drop(x + self.vit.pos_embed)
-        for block_num in range(12):
-            x = self.vit.blocks[block_num](x)
-        x = self.vit.norm(x)
-        cls = self.vit.pre_logits(x)[:,0,:]
-        x = self.mlp_clients_tail[client_idx](cls)
-        return x, cls
 
 class MLP_cls_classes(nn.Module):
     def __init__(self,num_classes):
         super().__init__()
         self.norm = nn.LayerNorm((768,), eps=1e-06, elementwise_affine=True)
         self.identity = nn.Identity()
-        self.fc = nn.Linear(in_features=768, out_features=num_classes, bias=True)
+        # self.fc = nn.Linear(in_features=768, out_features=num_classes, bias=True)
+        self.fc = nn.Linear(in_features=768, out_features=num_classes)
 
     def forward(self, x):
         x = self.norm(x)
@@ -350,8 +146,10 @@ class SplitNetwork():
 
         """
         self.losses  = {'train':[[] for i in range(self.num_clients)], 'test':[[] for i in range(self.num_clients)]}
-        self.reg_losses  = {'train':[[] for i in range(self.num_clients)], 'test':[[] for i in range(self.num_clients)]}
+        self.aux_losses  = {'train':[[] for i in range(self.num_clients)], 'test':[[] for i in range(self.num_clients)]}
         self.balanced_accs = {'train':[[] for i in range(self.num_clients)], 'test':[[] for i in range(self.num_clients)]}
+        self.best_bacc = [0] * self.num_clients
+        self.report = [None] * self.num_clients
 
     def set_optimizer(self, name, lr):
         """
@@ -443,7 +241,7 @@ class SplitNetwork():
                 whole_preds.append(predicted.detach().cpu())    
             self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, len(self.testloader), whole_probs, train= False)
 
-    def metrics(self, client_i, whole_labels, whole_preds, running_loss_client_i, running_reg_loss_client_i, len_loader, whole_probs, train):
+    def metrics(self, client_i, whole_labels, whole_preds, running_loss_client_i, running_aux_loss_client_i, len_loader, whole_probs, train):
         """
         Save metrics as pickle files and the model as .pt file.
         
@@ -451,34 +249,41 @@ class SplitNetwork():
         whole_labels = torch.cat(whole_labels)
         whole_preds = torch.cat(whole_preds)
         loss_epoch = running_loss_client_i/len_loader
-        reg_loss_epoch = running_reg_loss_client_i/len_loader
-        balanced_acc = balanced_accuracy_score(whole_labels.detach().cpu(), whole_preds.detach().cpu())
+        aux_loss_epoch = running_aux_loss_client_i/len_loader
+        y_true = whole_labels.detach().cpu()
+        y_pred = whole_preds.detach().cpu()
+        balanced_acc = balanced_accuracy_score(y_true, y_pred)
        
         if train == True:
             eval_name = 'train'
         else:
             eval_name = 'test'
+            if balanced_acc > self.best_bacc[client_i]:
+                print('Save the best model!')
+                self.best_bacc[client_i] = balanced_acc
+                self.report[client_i] = classification_report(y_true, y_pred)
+                torch.save(self.network, os.path.join(self.base_dir, 'best_model.pth'))
 
         self.losses[eval_name][client_i].append(loss_epoch)
-        self.reg_losses[eval_name][client_i].append(reg_loss_epoch)
+        self.aux_losses[eval_name][client_i].append(aux_loss_epoch)
         self.balanced_accs[eval_name][client_i].append(balanced_acc)
 
         print(f"client{client_i}_{eval_name}:")
         print(f" Loss {eval_name}:{loss_epoch:.3f}")
-        print(f" Reg loss {eval_name}:{reg_loss_epoch:.3f}")
+        print(f" Aux loss {eval_name}:{aux_loss_epoch:.3f}")
         print(f"balanced accuracy {eval_name}:{balanced_acc:.3f}")
 
     def save_pickles(self, base_dir): 
         with open(os.path.join(base_dir,'loss_epoch'), 'wb') as handle:
             pkl.dump(self.losses, handle)
-        with open(os.path.join(base_dir,'reg_loss_epoch'), 'wb') as handle:
-            pkl.dump(self.reg_losses, handle)
+        with open(os.path.join(base_dir,'aux_loss_epoch'), 'wb') as handle:
+            pkl.dump(self.aux_losses, handle)
         with open(os.path.join(base_dir,'balanced_accs'), 'wb') as handle:
             pkl.dump(self.balanced_accs, handle)
 
 class FeSVBiS(nn.Module): 
     def __init__(
-        self, ViT_name, num_classes, alpha, device, segmentation,
+        self, ViT_name, num_classes, alpha, device, segmentation, prop_type,
         num_clients=6, in_channels=3, ViT_pretrained=False, 
         initial_block=1, final_block=6, resnet_dropout = None, DP = False, mean = None, std = None
         ) -> None:
@@ -506,34 +311,55 @@ class FeSVBiS(nn.Module):
         self.alpha = alpha
         self.segmentation = segmentation
         self.num_clients = num_clients
-        self.criterion = ContrastiveLoss(margin=1.0)
+        self.prop_type = prop_type
+
+        d_classifier = nn.Sequential(
+            nn.Linear(768, 100),
+            nn.BatchNorm1d(100),
+            nn.ReLU(inplace=True),
+            nn.Linear(100, 2) # use 2 if FTS is mapped into 0 and 1
+        )
+        self.domain_classifier =  nn.ModuleList([copy.deepcopy(d_classifier) for i in range(num_clients)])
+        # self.domain_classifier.add_module('d_softmax', nn.LogSoftmax(dim=1))
 
     def forward(self, x, y, chosen_block, client_idx):
         x_orig = self.resnet50_clients[client_idx](x)
+        # print(f'x_orig.shape: {x_orig.shape}')
 
-        if self.alpha != 0:
+        if self.prop_type == 'fedcial':
+            # source label loss
+            z = torch.mean(x_orig, dim=1)
+            # print(f'z.shape: {z.shape}')
+
+            # source domain loss
+            reverse_feature = ReverseLayerF.apply(z, self.alpha)
+            # print(f'reverse_feature.shape: {reverse_feature.shape}')
+            aux_output_s = self.domain_classifier[client_idx](reverse_feature)
+
+            # target domain loss
             batch_size = x.shape[0]
-            d = client_idx
+            
+            if self.num_clients == 3: #DDI
+                if client_idx == 0:
+                    d = random.choice([0, 1])
+                elif client_idx == 1:
+                    d = random.choice([2, 3])
+                elif client_idx == 2:
+                    d = random.choice([4, 5])
+            else:
+                d = client_idx   
             d_new = torch.randint(0, self.num_clients, (batch_size, )).to(self.device)
-            x_new, y_new = transition_batch_images(
-                x, y, d, d_new, self.segmentation, self.device
+            # print(f'in forward model. imgs.shape: {imgs.shape}, type: {type(imgs)}')
+            x_new, y_new = process_image(
+                x, d, d_new, self.device
             )
 
-            z = torch.mean(F.relu(x_orig), dim=1)
-            z_new = torch.mean(F.relu(self.resnet50_clients[client_idx](x_new)), dim=1)
-            reg = self.alpha * self.criterion(z_new, z, y_new.to(self.device))
+            z_new = torch.mean(self.resnet50_clients[client_idx](x_new), dim=1)
+            reverse_feature = ReverseLayerF.apply(z_new, self.alpha)
+            aux_output_t = self.domain_classifier[client_idx](reverse_feature)
         else:
-            # reg = 0
-            batch_size = x.shape[0]
-            d = client_idx
-            d_new = torch.randint(0, self.num_clients, (batch_size, )).to(self.device)
-            x_new, y_new = transition_batch_images(
-                x, y, d, d_new, self.segmentation, self.device
-            )
+            aux_output = 0
 
-            z = torch.mean(F.relu(x_orig), dim=1)
-            z_new = torch.mean(F.relu(self.resnet50_clients[client_idx](x_new)), dim=1)
-            reg = 1 * self.criterion(z_new, z, y_new.to(self.device))
         x = x_orig
 
         if self.DP: 
@@ -543,7 +369,10 @@ class FeSVBiS(nn.Module):
             x = self.vit.blocks[block_num](x)
         x = self.common_network(x)
         x = self.mlp_clients_tail[client_idx](x)
-        return x, reg
+        if self.prop_type == 'fedcial':
+            return x, aux_output_s, aux_output_t, y_new
+        else:
+            return x, aux_output
 
 
 class ResidualBlock(nn.Module):
@@ -607,7 +436,7 @@ class SplitFeSViBS(SplitNetwork):
 
         """
         running_loss_client_i = 0
-        running_reg_loss_client_i = 0
+        running_aux_loss_client_i = 0
         whole_labels = []
         whole_preds = []
         whole_probs = []
@@ -625,21 +454,29 @@ class SplitFeSViBS(SplitNetwork):
             self.optimizer.zero_grad()
             imgs, labels = data[0].to(self.device), data[1].to(self.device)
             labels = labels.reshape(labels.shape[0])
-            tail_output, reg_loss = self.network(x=imgs, y=labels, chosen_block=self.chosen_block, client_idx = client_i)
+            # print(f'imgs.shape: {imgs.shape}, type: {type(imgs)}')
+            tail_output, aux_output_s, aux_output_t, y_new = self.network(x=imgs, y=labels, chosen_block=self.chosen_block, client_idx = client_i)
             loss = self.criterion(tail_output, labels)
-            if self.network.alpha == 0:
-                loss.backward()
+            if self.network.prop_type == 'fedcial':
+                domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
+                aux_loss_s = self.criterion(aux_output_s, tensor_i)
+                aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
             else:
-                (loss + reg_loss).backward()
+                aux_loss = aux_output
+            if self.network.prop_type == 'fedcial':
+                (loss + aux_loss_s + aux_loss_t).backward()
+                running_aux_loss_client_i+= aux_loss_s.item() + aux_loss_t.item() 
+            else:
+                loss.backward()
             self.optimizer.step()
             running_loss_client_i+= loss.item() 
             # if self.network.alpha != 0:
-            running_reg_loss_client_i+= reg_loss.item() 
             _, predicted = torch.max(tail_output, 1)
             whole_probs.append(torch.nn.Softmax(dim = -1)(tail_output).detach().cpu())
             whole_labels.append(labels.detach().cpu())
             whole_preds.append(predicted.detach().cpu()) 
-        self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_reg_loss_client_i, len(self.CLIENTS_DATALOADERS[client_i]), whole_probs, train = True)
+        self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_aux_loss_client_i, len(self.CLIENTS_DATALOADERS[client_i]), whole_probs, train = True)
         
         weight_dic['blocks'] = weight_vec(self.network.vit.blocks).detach().cpu()
         weight_dic['cls'] = self.network.vit.cls_token.detach().cpu()
@@ -659,10 +496,11 @@ class SplitFeSViBS(SplitNetwork):
                 
         """
         running_loss_client_i = 0
-        running_reg_loss_client_i = 0
+        running_aux_loss_client_i = 0
         whole_labels = []
         whole_preds = []
         whole_probs = []
+        self.train_chosen_blocks = [6,2,5,4,6,3]
         num_b = self.train_chosen_blocks[client_i]
         print(f"Chosen block for testing: {num_b}")
         self.network.eval()
@@ -670,16 +508,141 @@ class SplitFeSViBS(SplitNetwork):
             for data in tqdm(self.testloaders[client_i]): 
                 imgs, labels = data[0].to(self.device), data[1].to(self.device)
                 labels = labels.reshape(labels.shape[0])
-                tail_output, reg_loss = self.network(x=imgs, y=labels, chosen_block=num_b, client_idx = client_i)
+                tail_output, aux_output_s, aux_output_t, y_new = self.network(x=imgs, y=labels, chosen_block=num_b, client_idx = client_i)
                 loss = self.criterion(tail_output, labels)
+                if self.network.prop_type == 'dann':
+                    tensor_i = torch.full((labels.shape[0],), client_i).to(self.device)
+                    aux_loss = self.criterion(aux_output, tensor_i)
+                elif self.network.prop_type == 'fedcial':
+                    domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                    tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
+                    aux_loss_s = self.criterion(aux_output_s, tensor_i)
+                    aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
+                else:
+                    aux_loss = aux_output
                 running_loss_client_i+= loss.item() 
                 # if self.network.alpha != 0:
-                running_reg_loss_client_i+= reg_loss.item() 
+                if self.network.prop_type == 'fedcial':
+                    running_aux_loss_client_i+= aux_loss_s.item() + aux_loss_t.item() 
                 _, predicted = torch.max(tail_output, 1)
                 whole_probs.append(torch.nn.Softmax(dim = -1)(tail_output).detach().cpu())
                 whole_labels.append(labels.detach().cpu())
                 whole_preds.append(predicted.detach().cpu())    
-            self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_reg_loss_client_i, len(self.testloaders[client_i]), whole_probs, train= False)
+            self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_aux_loss_client_i, len(self.testloaders[client_i]), whole_probs, train= False)
+
+    def inference(self, client_i):
+        """
+        Federated evaluation loop. 
+
+        client_i: Client index.
+                
+        """
+        running_loss_client_i = 0
+        running_aux_loss_client_i = 0
+        whole_labels = []
+        whole_preds = []
+        whole_probs = []
+        self.train_chosen_blocks = [6,2,5,4,6,3]
+        num_b = self.train_chosen_blocks[client_i]
+        print(f"Chosen block for testing: {num_b}")
+        self.network.eval()
+        with torch.no_grad():
+            for data in tqdm(self.testloaders[client_i]): 
+                imgs, labels = data[0].to(self.device), data[1].to(self.device)
+                labels = labels.reshape(labels.shape[0])
+                tail_output, aux_output_s, aux_output_t, y_new = self.network(x=imgs, y=labels, chosen_block=num_b, client_idx = client_i)
+                loss = self.criterion(tail_output, labels)
+                if self.network.prop_type == 'dann':
+                    tensor_i = torch.full((labels.shape[0],), client_i).to(self.device)
+                    aux_loss = self.criterion(aux_output, tensor_i)
+                elif self.network.prop_type == 'fedcial':
+                    domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                    tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
+                    aux_loss_s = self.criterion(aux_output_s, tensor_i)
+                    aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
+                else:
+                    aux_loss = aux_output
+                running_loss_client_i+= loss.item() 
+                # if self.network.alpha != 0:
+                if self.network.prop_type == 'fedcial':
+                    running_aux_loss_client_i+= aux_loss_s.item() + aux_loss_t.item() 
+                _, predicted = torch.max(tail_output, 1)
+                whole_probs.append(torch.nn.Softmax(dim = -1)(tail_output).detach().cpu())
+                whole_labels.append(labels.detach().cpu())
+                whole_preds.append(predicted.detach().cpu())    
+            self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_aux_loss_client_i, len(self.testloaders[client_i]), whole_probs, train= True)
+
+    def extract_feature(self, client_i):
+        
+        self.network.eval()
+        features = []
+        with torch.no_grad():
+            for data in tqdm(self.testloaders[client_i]): 
+                imgs, labels = data[0].to(self.device), data[1].to(self.device)
+                feature_batch = self.network.resnet50_clients[client_i](x=imgs)
+                features.append(feature_batch.detach().cpu())
+        features = torch.cat(features)
+        print(f'features.shape:{features.shape}')
+        features = features.mean(dim=1)
+        print(f'features shape after mean:{features.shape}')
+
+        # Normalize features for cosine similarity
+        normalized_features = F.normalize(features, p=2, dim=1)
+
+        # Compute pairwise cosine similarity (convert to distance)
+        cosine_similarity_matrix = torch.mm(normalized_features, normalized_features.T)  # Cosine similarity
+        cosine_distance_matrix = 1 - cosine_similarity_matrix  # Convert to distance
+
+        # Compute pairwise Earth Mover's Distance (EMD) (approximated using L1 distance)
+        emd_distance_matrix = torch.cdist(features, features, p=1)  # Manhattan distance as an EMD proxy
+
+        # Print results
+        print("Pairwise Cosine Distance:\n", cosine_distance_matrix.cpu().numpy())
+        print("\nPairwise Earth Mover’s Distance (EMD Approximation - L1 Norm):\n", emd_distance_matrix.cpu().numpy())
+
+        # Compute pairwise L2 distance
+        pairwise_l2 = torch.cdist(features, features, p=2)
+
+        print("Pairwise L2 Distance Matrix:\n", pairwise_l2)
+
+        # 4. Calculate pairwise distances
+        features = features.cpu().numpy()
+        cos = CosineSimilarity(dim=0)
+        num_images = len(features)
+        cosine_matrix = np.zeros((num_images, num_images))
+        emd_matrix = np.zeros((num_images, num_images))
+
+        for i in range(num_images):
+            for j in range(num_images):
+                # Cosine distance
+                cosine_matrix[i,j] = 1 - cos(
+                    torch.tensor(features[i]),
+                    torch.tensor(features[j])
+                ).item()
+                
+                # Earth Mover's Distance
+                hist1 = features[i].flatten()
+                hist2 = features[j].flatten()
+                
+                # Normalize histograms
+                hist1 = hist1 / hist1.sum()
+                hist2 = hist2 / hist2.sum()
+                
+                # Create ground distance matrix
+                distance_matrix = np.abs(np.arange(len(hist1))[:, None] - np.arange(len(hist2)))
+
+                # Convert histograms and distance matrix to float64
+                hist1 = hist1.astype(np.float64)
+                hist2 = hist2.astype(np.float64)
+                distance_matrix = distance_matrix.astype(np.float64)
+                
+                emd_matrix[i,j] = emd(hist1, hist2, distance_matrix)
+
+        print("Cosine Distance Matrix:")
+        print(cosine_matrix)
+        print("\nEMD Matrix:")
+        print(emd_matrix)
+
 
     def eval_round(self, client_i):
         """
@@ -689,7 +652,7 @@ class SplitFeSViBS(SplitNetwork):
                 
         """
         running_loss_client_i = 0
-        running_reg_loss_client_i = 0
+        running_aux_loss_client_i = 0
         whole_labels = []
         whole_preds = []
         whole_probs = []
@@ -700,31 +663,49 @@ class SplitFeSViBS(SplitNetwork):
             for data in tqdm(self.testloader): 
                 imgs, labels = data[0].to(self.device), data[1].to(self.device)
                 labels = labels.reshape(labels.shape[0])
-                tail_output, reg_loss = self.network(x=imgs, y=labels, chosen_block=num_b, client_idx = client_i)
+                tail_output, aux_output_s, aux_output_t, y_new = self.network(x=imgs, y=labels, chosen_block=num_b, client_idx = client_i)
                 loss = self.criterion(tail_output, labels)
+                if self.network.prop_type == 'dann':
+                    tensor_i = torch.full((labels.shape[0],), client_i).to(self.device)
+                    aux_loss = self.criterion(aux_output, tensor_i)
+                elif self.network.prop_type == 'fedcial':
+                    domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                    tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
+                    aux_loss_s = self.criterion(aux_output_s, tensor_i)
+                    aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
+                else:
+                    aux_loss = aux_output
                 running_loss_client_i+= loss.item() 
                 # if self.network.alpha != 0:
-                running_reg_loss_client_i+= reg_loss.item() 
+                if self.network.prop_type == 'circle' or self.network.prop_type == 'dann':
+                    running_aux_loss_client_i+= aux_loss.item() 
+                elif self.network.prop_type == 'fedcial':
+                    running_aux_loss_client_i+= aux_loss_s.item() + aux_loss_t.item() 
                 _, predicted = torch.max(tail_output, 1)
                 whole_probs.append(torch.nn.Softmax(dim = -1)(tail_output).detach().cpu())
                 whole_labels.append(labels.detach().cpu())
                 whole_preds.append(predicted.detach().cpu())    
-            self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_reg_loss_client_i, len(self.testloaders[client_i]), whole_probs, train= False)
+            self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_aux_loss_client_i, len(self.testloaders[client_i]), whole_probs, train= False)
 
-class ContrastiveLoss(nn.Module):
-    def __init__(self, margin=1.0):
-        super(ContrastiveLoss, self).__init__()
-        self.margin = margin
+    def show_report(self): 
+        print('Best test bacc:')
+        [print(item) for item in self.best_bacc]
+        print("Classification Report:")
+        for i,item in enumerate(self.report):
+            print(f'Client-{i}:')
+            print(item)
 
-    def forward(self, output1, output2, label):
-        # Compute the Euclidean distance between embeddings
-        euclidean_distance = torch.nn.functional.pairwise_distance(output1, output2)
-        # print(f"output1.shape: {output1.shape}")
-        # print(f"euclidean_distance.shape: {euclidean_distance.shape}")
-        # print(f"label.shape: {label.shape}")
-        # Contrastive loss formula
-        loss = torch.mean(
-            (1 - label) * torch.pow(euclidean_distance, 2) +  # Similar pairs
-            label * torch.pow(torch.clamp(self.margin - euclidean_distance, min=0.0), 2)  # Dissimilar pairs
-        )
-        return loss
+class ReverseLayerF(Function):
+
+    @staticmethod
+    def forward(ctx, x, alpha):
+        ctx.alpha = alpha
+
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        output = grad_output.neg() * ctx.alpha
+
+        return output, None
+

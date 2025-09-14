@@ -176,7 +176,7 @@ def isic2019(input_size = 224, root_dir = './ISIC_2019_Training_Input_preprocess
 
     return clients_dataloader_train, test_dataloaders, centralized_dataloader_train, clients_datasets_train, test_datasets, test_dataloader_centralized
 
-def other(input_size, root_dir, csv_file_path, batch_size, num_workers, num_clients = 0):
+def other(input_size, root_dir, csv_file_path, batch_size, num_workers, num_clients = 0, noaugmentation = False):
     
     """
         Function that return train and test dataloaders and datasets fir centralized training and federated settings. 
@@ -192,38 +192,38 @@ def other(input_size, root_dir, csv_file_path, batch_size, num_workers, num_clie
     clients_datasets_train = [
         OTHER(
         csv_file_path= csv_file_path, 
-        root_dir=root_dir,client_id=i,train=True, centralized=False, input_size= input_size) for i in range(num_clients)
+        root_dir=root_dir,client_id=i,train=True, centralized=False, input_size= input_size, noaugmentation = noaugmentation) for i in range(num_clients)
     ]
     
     test_datasets = [
          OTHER(
         csv_file_path= csv_file_path, 
-        root_dir=root_dir, client_id=i, train=False, centralized=False, input_size= input_size) for i in range(num_clients)
+        root_dir=root_dir, client_id=i, train=False, centralized=False, input_size= input_size, noaugmentation = noaugmentation) for i in range(num_clients)
         
     ]
     
     centralized_dataset_train = OTHER(
         csv_file_path= csv_file_path, 
-        root_dir=root_dir, client_id=None ,train=True, centralized=True, input_size= input_size
+        root_dir=root_dir, client_id=None ,train=True, centralized=True, input_size= input_size, noaugmentation = noaugmentation
     )
     
     clients_dataloader_train = [
         DataLoader(
-        dataset=clients_datasets_train[i],batch_size= batch_size, shuffle=True, num_workers=num_workers
+        dataset=clients_datasets_train[i],batch_size= batch_size, shuffle=True, num_workers=num_workers, drop_last=True
         ) for i in range(num_clients)
     ]
     
     test_dataloaders = [
-        DataLoader(dataset=test_datasets[i],batch_size= batch_size, shuffle=False, num_workers=num_workers)
+        DataLoader(dataset=test_datasets[i],batch_size= batch_size, shuffle=False, num_workers=num_workers, drop_last=True)
         for i in range(num_clients)
     ]
 
     test_centralized_dataset =  OTHER(
         csv_file_path= csv_file_path, 
-        root_dir=root_dir, client_id=None , train=False, centralized=True, input_size= input_size
+        root_dir=root_dir, client_id=None , train=False, centralized=True, input_size= input_size, noaugmentation = noaugmentation
         )
 
-    test_dataloader_centralized = DataLoader(dataset=test_centralized_dataset,batch_size= batch_size, shuffle=False, num_workers=num_workers)
+    test_dataloader_centralized = DataLoader(dataset=test_centralized_dataset,batch_size= batch_size, shuffle=False, num_workers=num_workers, drop_last=True)
 
     
     centralized_dataloader_train = DataLoader(dataset=centralized_dataset_train,batch_size= batch_size, shuffle=True, num_workers=num_workers)
