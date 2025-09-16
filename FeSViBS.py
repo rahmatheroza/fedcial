@@ -84,7 +84,8 @@ def fesvibs(args):
             num_clients = args.num_clients, in_channels = num_channels,
             ViT_pretrained= args.pretrained,
             initial_block= args.initial_block, final_block= args.final_block,
-            resnet_dropout= args.resnet_dropout, DP=args.DP, mean= mean, std= std
+            resnet_dropout= args.resnet_dropout, DP=args.DP, mean= mean, std= std,
+            dataset_name= args.dataset_name
             ).to(device)
     
     Split = models.SplitFeSViBS(
@@ -114,6 +115,7 @@ def fesvibs(args):
         if args.prop_type == 'dann' or args.prop_type == 'fedcial':
             Split.network.alpha = 2 / (1 + math.exp(-10 * (r / args.Epochs))) - 1
         for client_i in range(args.num_clients):
+            Split.current_epoch = r  # Set current epoch for fairness metrics
             weight_dict = Split.train_round(client_i)
             if client_i == 0: 
                 agg_weights = weight_dict
@@ -174,6 +176,15 @@ def fesvibs(args):
        
         for client_i in range(args.num_clients):
             Split.fed_eval_round(client_i)
+        
+        # Report fairness metrics every 10 epochs
+        if args.track_fairness_metrics and (r+1) % 10 == 0:
+            print('=== FAIRNESS METRICS ===')
+            print(Split.fairness_metrics.get_fairness_summary())
+            
+            if args.save_fairness_plots:
+                plot_path = os.path.join(save_dir, f'fairness_plots_epoch_{r+1}.png')
+                Split.fairness_metrics.plot_fairness_trends(save_path=plot_path)
             
         print('---------')
 
@@ -216,6 +227,9 @@ if __name__ == "__main__":
     parser.add_argument('--prop_type', type=str, choices=['dann', 'circle', 'fedcial'], default = 'fedcial', help='Type of the proposed idea')
     parser.add_argument('--noaugmentation', type=bool, default= False, help='No data augmentation, default: False')
     parser.add_argument('--fed_domain', type=bool, default= False, help='No domain federation, default: False')
+    parser.add_argument('--use_data_driven_fst', type=bool, default= False, help='Use data-driven FST assignment instead of hardcoded, default: False')
+    parser.add_argument('--track_fairness_metrics', type=bool, default= True, help='Track fairness metrics across FST categories, default: True')
+    parser.add_argument('--save_fairness_plots', type=bool, default= False, help='Save fairness visualization plots, default: False')
     args = parser.parse_args()
 
     fesvibs(args)

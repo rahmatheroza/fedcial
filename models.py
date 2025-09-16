@@ -11,6 +11,8 @@ from sklearn.metrics import balanced_accuracy_score, classification_report
 
 from dataset import blood_noniid, bloodmnisit, distribute_data
 from utils import weight_vec
+from fairness_metrics import FairnessMetrics, create_fst_labels_from_transformations
+from dataset_fst_config import DatasetFSTConfig
 
 import torch.nn.functional as F
 from torchvision.transforms.functional import adjust_brightness, adjust_contrast, adjust_hue
@@ -83,10 +85,13 @@ def process_image(batch_tensor, current_transformation, target_transformations, 
 
         if current_transformation <= 2:
             tgt_type = current_transformation + 3
-            domain_label_t = torch.tensor(1).to(device)
         else:
             tgt_type = current_transformation - 3
-            domain_label_t = torch.tensor(0).to(device)
+        
+        # Use dataset-aware domain label generation
+        # For now, we'll use the target type directly, but this could be enhanced
+        # to use the dataset configuration for proper domain label mapping
+        domain_label_t = torch.tensor(tgt_type).to(device)
 
         transformed_image = fitzpatrick_transfer(image, current_transformation, tgt_type)
 
@@ -285,7 +290,8 @@ class FeSVBiS(nn.Module):
     def __init__(
         self, ViT_name, num_classes, alpha, device, segmentation, prop_type,
         num_clients=6, in_channels=3, ViT_pretrained=False, 
-        initial_block=1, final_block=6, resnet_dropout = None, DP = False, mean = None, std = None
+        initial_block=1, final_block=6, resnet_dropout = None, DP = False, mean = None, std = None,
+        dataset_name='other'
         ) -> None:
         super().__init__()
 
@@ -312,12 +318,18 @@ class FeSVBiS(nn.Module):
         self.segmentation = segmentation
         self.num_clients = num_clients
         self.prop_type = prop_type
+        self.dataset_name = dataset_name
+        
+        # Get dataset-specific FST configuration
+        self.fst_config = DatasetFSTConfig.get_dataset_config(dataset_name, num_clients)
+        print(f"Initialized FeSVBiS with {self.fst_config['fst_system']} FST system")
+        DatasetFSTConfig.print_config_summary(self.fst_config)
 
         d_classifier = nn.Sequential(
             nn.Linear(768, 100),
             nn.BatchNorm1d(100),
             nn.ReLU(inplace=True),
-            nn.Linear(100, 2) # use 2 if FTS is mapped into 0 and 1
+            nn.Linear(100, self.fst_config['domain_classifier_output_size']) # Dynamic output size based on dataset
         )
         self.domain_classifier =  nn.ModuleList([copy.deepcopy(d_classifier) for i in range(num_clients)])
         # self.domain_classifier.add_module('d_softmax', nn.LogSoftmax(dim=1))
@@ -339,15 +351,8 @@ class FeSVBiS(nn.Module):
             # target domain loss
             batch_size = x.shape[0]
             
-            if self.num_clients == 3: #DDI
-                if client_idx == 0:
-                    d = random.choice([0, 1])
-                elif client_idx == 1:
-                    d = random.choice([2, 3])
-                elif client_idx == 2:
-                    d = random.choice([4, 5])
-            else:
-                d = client_idx   
+            # Use dataset-aware FST assignment
+            d = DatasetFSTConfig.get_random_fst_for_client(client_idx, self.fst_config)
             d_new = torch.randint(0, self.num_clients, (batch_size, )).to(self.device)
             # print(f'in forward model. imgs.shape: {imgs.shape}, type: {type(imgs)}')
             x_new, y_new = process_image(
@@ -389,7 +394,7 @@ class ResidualBlock(nn.Module):
         self.relu = nn.ReLU()
         self.out_channels = out_channels
         self.pool = nn.AvgPool2d(14, stride=1)
-        self.dropout = nn.Dropout2d(p=drop_out)
+        self.dropout = nn.Dropout2d(p=drop_out) if drop_out is not None else None
         self.drop_out = drop_out
 
     def forward(self, x):
@@ -423,6 +428,10 @@ class SplitFeSViBS(SplitNetwork):
         self.criterion = criterion
         self.base_dir = base_dir
         self.train_chosen_blocks = [0] * num_clients
+        
+        # Initialize fairness metrics tracking with dataset configuration
+        num_fst = network.fst_config['num_fst_labels'] if hasattr(network, 'fst_config') else 6
+        self.fairness_metrics = FairnessMetrics(num_fst=num_fst, fst_config=getattr(network, 'fst_config', None))
 
     def set_optimizer_mel(self, name, lr):
         if name == 'Adam':
@@ -458,7 +467,10 @@ class SplitFeSViBS(SplitNetwork):
             tail_output, aux_output_s, aux_output_t, y_new = self.network(x=imgs, y=labels, chosen_block=self.chosen_block, client_idx = client_i)
             loss = self.criterion(tail_output, labels)
             if self.network.prop_type == 'fedcial':
-                domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                # Use dataset-aware FST assignment for source domain
+                source_fst = DatasetFSTConfig.get_random_fst_for_client(client_i, self.network.fst_config)
+                domain_label_s = DatasetFSTConfig.get_domain_label(source_fst, self.network.fst_config)
+                
                 tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
                 aux_loss_s = self.criterion(aux_output_s, tensor_i)
                 aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
@@ -477,6 +489,15 @@ class SplitFeSViBS(SplitNetwork):
             whole_labels.append(labels.detach().cpu())
             whole_preds.append(predicted.detach().cpu()) 
         self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_aux_loss_client_i, len(self.CLIENTS_DATALOADERS[client_i]), whole_probs, train = True)
+        
+        # Calculate fairness metrics if using FedCial
+        if self.network.prop_type == 'fedcial' and hasattr(self, 'current_epoch'):
+            # Create FST labels from transformations (simplified - using client_idx as proxy)
+            fst_labels = torch.full((len(whole_labels),), client_idx % 6).to(self.device)
+            fairness_metrics = self.fairness_metrics.calculate_fst_metrics(
+                torch.cat(whole_probs), torch.cat(whole_labels), fst_labels, 
+                self.current_epoch, client_i
+            )
         
         weight_dic['blocks'] = weight_vec(self.network.vit.blocks).detach().cpu()
         weight_dic['cls'] = self.network.vit.cls_token.detach().cpu()
@@ -514,7 +535,9 @@ class SplitFeSViBS(SplitNetwork):
                     tensor_i = torch.full((labels.shape[0],), client_i).to(self.device)
                     aux_loss = self.criterion(aux_output, tensor_i)
                 elif self.network.prop_type == 'fedcial':
-                    domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                    # Use dataset-aware FST assignment for source domain (consistent with training)
+                    source_fst = DatasetFSTConfig.get_random_fst_for_client(client_i, self.network.fst_config)
+                    domain_label_s = DatasetFSTConfig.get_domain_label(source_fst, self.network.fst_config)
                     tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
                     aux_loss_s = self.criterion(aux_output_s, tensor_i)
                     aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
@@ -556,7 +579,9 @@ class SplitFeSViBS(SplitNetwork):
                     tensor_i = torch.full((labels.shape[0],), client_i).to(self.device)
                     aux_loss = self.criterion(aux_output, tensor_i)
                 elif self.network.prop_type == 'fedcial':
-                    domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                    # Use dataset-aware FST assignment for source domain (consistent with training)
+                    source_fst = DatasetFSTConfig.get_random_fst_for_client(client_i, self.network.fst_config)
+                    domain_label_s = DatasetFSTConfig.get_domain_label(source_fst, self.network.fst_config)
                     tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
                     aux_loss_s = self.criterion(aux_output_s, tensor_i)
                     aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
@@ -669,7 +694,9 @@ class SplitFeSViBS(SplitNetwork):
                     tensor_i = torch.full((labels.shape[0],), client_i).to(self.device)
                     aux_loss = self.criterion(aux_output, tensor_i)
                 elif self.network.prop_type == 'fedcial':
-                    domain_label_s = int(client_i/3) #to map the FST 012 -> 0; 345 -> 1
+                    # Use dataset-aware FST assignment for source domain (consistent with training)
+                    source_fst = DatasetFSTConfig.get_random_fst_for_client(client_i, self.network.fst_config)
+                    domain_label_s = DatasetFSTConfig.get_domain_label(source_fst, self.network.fst_config)
                     tensor_i = torch.full((labels.shape[0],), domain_label_s).to(self.device)
                     aux_loss_s = self.criterion(aux_output_s, tensor_i)
                     aux_loss_t = self.criterion(aux_output_t, y_new.long().to(self.device))
