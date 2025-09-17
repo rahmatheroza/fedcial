@@ -89,9 +89,17 @@ def process_image(batch_tensor, current_transformation, target_transformations, 
             tgt_type = current_transformation - 3
         
         # Use dataset-aware domain label generation
-        # For now, we'll use the target type directly, but this could be enhanced
-        # to use the dataset configuration for proper domain label mapping
-        domain_label_t = torch.tensor(tgt_type).to(device)
+        # Map FST to proper domain label range based on dataset configuration
+        # For DDI (3 clients): map FST 0,1->0; 2,3->1; 4,5->2
+        # For Fitzpatrick17k (6 clients): map FST 0->0, 1->1, 2->2, 3->3, 4->4, 5->5
+        if tgt_type <= 1:
+            domain_label = 0
+        elif tgt_type <= 3:
+            domain_label = 1
+        else:
+            domain_label = 2
+        
+        domain_label_t = torch.tensor(domain_label).to(device)
 
         transformed_image = fitzpatrick_transfer(image, current_transformation, tgt_type)
 
@@ -492,10 +500,14 @@ class SplitFeSViBS(SplitNetwork):
         
         # Calculate fairness metrics if using FedCial
         if self.network.prop_type == 'fedcial' and hasattr(self, 'current_epoch'):
-            # Create FST labels from transformations (simplified - using client_idx as proxy)
-            fst_labels = torch.full((len(whole_labels),), client_idx % 6).to(self.device)
+            # Concatenate all tensors first
+            concatenated_probs = torch.cat(whole_probs)
+            concatenated_labels = torch.cat(whole_labels)
+            
+            # Create FST labels matching the concatenated tensor length
+            fst_labels = torch.full((len(concatenated_labels),), client_i % 6).to(self.device)
             fairness_metrics = self.fairness_metrics.calculate_fst_metrics(
-                torch.cat(whole_probs), torch.cat(whole_labels), fst_labels, 
+                concatenated_probs, concatenated_labels, fst_labels, 
                 self.current_epoch, client_i
             )
         

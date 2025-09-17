@@ -31,6 +31,12 @@ class FairnessMetrics:
             epoch: Current epoch
             client_idx: Client index
         """
+        # Ensure all tensors are on the same device
+        device = predictions.device
+        predictions = predictions.to(device)
+        labels = labels.to(device)
+        fst_labels = fst_labels.to(device)
+        
         # Convert predictions to class predictions
         pred_classes = torch.argmax(predictions, dim=1)
         
