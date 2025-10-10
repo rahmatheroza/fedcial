@@ -1,0 +1,11 @@
+Experiment|Loss Type|Loss Params|Sampling Strategy|Save Dir
+baseline_ce|ce||none|/home/rh22708/m5/exp/exp7_data_driven_experiments/baseline_ce_20251005_144720
+weighted_ce|weighted_ce|--weight_type balanced|none|/home/rh22708/m5/exp/exp7_data_driven_experiments/weighted_ce_20251005_144818
+focal_gamma_1.0|focal|--gamma 1.0|none|/home/rh22708/m5/exp/exp7_data_driven_experiments/focal_gamma_1.0_20251005_144913
+focal_gamma_1.5|focal|--gamma 1.5|none|/home/rh22708/m5/exp/exp7_data_driven_experiments/focal_gamma_1.5_20251005_145007
+focal_gamma_2.0|focal|--gamma 2.0|none|/home/rh22708/m5/exp/exp7_data_driven_experiments/focal_gamma_2.0_20251005_145104
+label_smoothing|label_smoothing|--smoothing 0.1|none|/home/rh22708/m5/exp/exp7_data_driven_experiments/label_smoothing_20251005_145203
+weighted_ce_weighted_sampling|weighted_ce|--weight_type balanced|weighted|/home/rh22708/m5/exp/exp7_data_driven_experiments/weighted_ce_weighted_sampling_20251005_145259
+focal_gamma_2.0_weighted_sampling|focal|--gamma 2.0|weighted|/home/rh22708/m5/exp/exp7_data_driven_experiments/focal_gamma_2.0_weighted_sampling_20251005_145424
+ce_weighted_sampling|ce||weighted|/home/rh22708/m5/exp/exp7_data_driven_experiments/ce_weighted_sampling_20251005_145548
+ce_smote_sampling|ce||smote|/home/rh22708/m5/exp/exp7_data_driven_experiments/ce_smote_sampling_20251005_145716

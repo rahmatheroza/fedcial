@@ -539,10 +539,10 @@ class SplitNetwork():
         else:
             eval_name = 'test'
             if balanced_acc > self.best_bacc[client_i]:
-                print('Save the best model!')
+                print('Best model found! (saving disabled to save storage)')
                 self.best_bacc[client_i] = balanced_acc
                 self.report[client_i] = classification_report(y_true, y_pred)
-                torch.save(self.network, os.path.join(self.base_dir, 'best_model.pth'))
+                # torch.save(self.network, os.path.join(self.base_dir, 'best_model.pth'))  # Disabled to save storage
 
         self.losses[eval_name][client_i].append(loss_epoch)
         self.aux_losses[eval_name][client_i].append(aux_loss_epoch)

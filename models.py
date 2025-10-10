@@ -163,6 +163,11 @@ class SplitNetwork():
         self.balanced_accs = {'train':[[] for i in range(self.num_clients)], 'test':[[] for i in range(self.num_clients)]}
         self.best_bacc = [0] * self.num_clients
         self.report = [None] * self.num_clients
+        
+        # NEW: Track global fairness score for best model selection
+        self.best_global_fairness_score = -float('inf')
+        self.current_epoch_baccs = {}  # Track current epoch's BAcc for each client
+        self.best_epoch = 0  # Track which epoch had best fairness
 
     def set_optimizer(self, name, lr):
         """
@@ -271,11 +276,13 @@ class SplitNetwork():
             eval_name = 'train'
         else:
             eval_name = 'test'
+            # Store current epoch's BAcc for global fairness calculation
+            self.current_epoch_baccs[client_i] = balanced_acc
+            
+            # Still track per-client best for reporting purposes
             if balanced_acc > self.best_bacc[client_i]:
-                print('Save the best model!')
                 self.best_bacc[client_i] = balanced_acc
                 self.report[client_i] = classification_report(y_true, y_pred)
-                torch.save(self.network, os.path.join(self.base_dir, 'best_model.pth'))
 
         self.losses[eval_name][client_i].append(loss_epoch)
         self.aux_losses[eval_name][client_i].append(aux_loss_epoch)
@@ -286,6 +293,57 @@ class SplitNetwork():
         print(f" Aux loss {eval_name}:{aux_loss_epoch:.3f}")
         print(f"balanced accuracy {eval_name}:{balanced_acc:.3f}")
 
+    def check_and_save_best_fairness_model(self, current_epoch):
+        """
+        Check if current epoch has best global fairness score and save model if so.
+        This should be called AFTER all clients have been evaluated for the epoch.
+        
+        Args:
+            current_epoch: Current training epoch number
+        """
+        # Ensure we have BAcc for all clients
+        if len(self.current_epoch_baccs) != self.num_clients:
+            print(f"Warning: Not all clients evaluated yet ({len(self.current_epoch_baccs)}/{self.num_clients})")
+            return
+        
+        # Calculate global fairness metrics
+        client_baccs = [self.current_epoch_baccs[i] for i in range(self.num_clients)]
+        worst_bacc = min(client_baccs)
+        best_bacc = max(client_baccs)
+        gap = best_bacc - worst_bacc
+        fairness_score = worst_bacc - 0.5 * gap
+        overall_bacc = sum(client_baccs) / self.num_clients
+        
+        # Check if this is the best fairness score so far
+        if fairness_score > self.best_global_fairness_score:
+            previous_best = self.best_global_fairness_score
+            self.best_global_fairness_score = fairness_score
+            self.best_epoch = current_epoch
+            
+            # Save the model (unless skipping)
+            if not getattr(self, 'skip_model_saving', False):
+                print(f'\n{"="*80}')
+                print(f'🏆 NEW BEST GLOBAL FAIRNESS MODEL FOUND! (Epoch {current_epoch})')
+                print(f'{"="*80}')
+                if previous_best > -float('inf'):
+                    print(f'  Fairness Score:     {fairness_score:.4f} (previous best: {previous_best:.4f}, +{fairness_score-previous_best:.4f})')
+                else:
+                    print(f'  Fairness Score:     {fairness_score:.4f} (first evaluation)')
+                print(f'  Overall BAcc:       {overall_bacc:.4f}')
+                print(f'  Client 0 BAcc:      {client_baccs[0]:.4f}')
+                print(f'  Client 1 BAcc:      {client_baccs[1]:.4f}')
+                print(f'  Client 2 BAcc:      {client_baccs[2]:.4f}')
+                print(f'  Worst-Group BAcc:   {worst_bacc:.4f}')
+                print(f'  Fairness Gap:       {gap:.4f}')
+                print(f'  Saving model to: {self.base_dir}/best_model.pth')
+                print(f'{"="*80}\n')
+                torch.save(self.network, os.path.join(self.base_dir, 'best_model.pth'))
+            else:
+                print(f'Best global fairness model found at epoch {current_epoch}! (Fairness Score: {fairness_score:.4f}, skipping save for storage optimization)')
+        
+        # Clear current epoch baccs for next epoch
+        self.current_epoch_baccs = {}
+    
     def save_pickles(self, base_dir): 
         with open(os.path.join(base_dir,'loss_epoch'), 'wb') as handle:
             pkl.dump(self.losses, handle)
@@ -426,6 +484,7 @@ class SplitFeSViBS(SplitNetwork):
         self, num_clients, device, 
         network, criterion, base_dir, 
         initial_block, final_block,
+        skip_model_saving=False,
         ):
 
         self.initial_block = initial_block
@@ -435,15 +494,76 @@ class SplitFeSViBS(SplitNetwork):
         self.network = network
         self.criterion = criterion
         self.base_dir = base_dir
+        self.skip_model_saving = skip_model_saving
         self.train_chosen_blocks = [0] * num_clients
         
         # Initialize fairness metrics tracking with dataset configuration
         num_fst = network.fst_config['num_fst_labels'] if hasattr(network, 'fst_config') else 6
         self.fairness_metrics = FairnessMetrics(num_fst=num_fst, fst_config=getattr(network, 'fst_config', None))
+        
+        # Initialize comprehensive fairness metrics if needed
+        self.comprehensive_fairness_metrics = None
+        self.use_comprehensive_fairness = False
+        self.current_epoch = 0
+        self.current_fold = None
+        self.current_seed = None
 
     def set_optimizer_mel(self, name, lr):
         if name == 'Adam':
             self.optimizer_mel = [torch.optim.Adam(self.mel_body[i].parameters(), lr = lr) for i in range(self.num_clients)]
+    
+    def enable_comprehensive_fairness(self, args):
+        """Enable comprehensive fairness metrics tracking"""
+        from comprehensive_fairness_metrics import ComprehensiveFairnessMetrics
+        
+        num_fst = self.network.fst_config['num_fst_labels'] if hasattr(self.network, 'fst_config') else 6
+        num_classes = getattr(args, 'num_classes', 2)
+        class_names = getattr(args, 'class_names', [f'Class_{i}' for i in range(num_classes)])
+        
+        self.comprehensive_fairness_metrics = ComprehensiveFairnessMetrics(
+            num_fst=num_fst, 
+            fst_config=getattr(self.network, 'fst_config', None),
+            class_names=class_names,
+            num_classes=num_classes
+        )
+        self.use_comprehensive_fairness = True
+        print(f"✅ Comprehensive fairness metrics enabled for {num_fst} FST groups, {num_classes} classes")
+    
+    def _collect_comprehensive_fairness_metrics(self, client_i, whole_labels, whole_preds, whole_probs, train=False):
+        """Collect comprehensive fairness metrics for evaluation"""
+        if not self.use_comprehensive_fairness:
+            return
+        
+        # Concatenate all predictions and labels
+        all_labels = torch.cat(whole_labels)
+        all_preds = torch.cat(whole_preds)
+        all_probs = torch.cat(whole_probs)
+        
+        # Create FST labels based on client assignment
+        # For DDI dataset (3 clients), each client represents a specific FST group
+        if hasattr(self.network, 'fst_config') and self.network.fst_config:
+            fst_labels = torch.full((all_labels.shape[0],), client_i).to(all_labels.device)
+        else:
+            # Fallback to client index as FST label
+            fst_labels = torch.full((all_labels.shape[0],), client_i).to(all_labels.device)
+        
+        # Calculate comprehensive metrics
+        phase = 'train' if train else 'test'
+        epoch = getattr(self, 'current_epoch', 0)
+        fold = getattr(self, 'current_fold', None)
+        seed = getattr(self, 'current_seed', None)
+        
+        self.comprehensive_fairness_metrics.calculate_comprehensive_metrics(
+            predictions=all_preds,
+            labels=all_labels,
+            fst_labels=fst_labels,
+            y_prob=all_probs,
+            epoch=epoch,
+            client_idx=client_i,
+            fold=fold,
+            seed=seed,
+            phase=phase
+        )
 
     def train_round(self, client_i):
         """
@@ -564,6 +684,10 @@ class SplitFeSViBS(SplitNetwork):
                 whole_labels.append(labels.detach().cpu())
                 whole_preds.append(predicted.detach().cpu())    
             self.metrics(client_i, whole_labels, whole_preds, running_loss_client_i, running_aux_loss_client_i, len(self.testloaders[client_i]), whole_probs, train= False)
+            
+            # Collect comprehensive fairness metrics if enabled
+            if self.use_comprehensive_fairness:
+                self._collect_comprehensive_fairness_metrics(client_i, whole_labels, whole_preds, whole_probs, train=False)
 
     def inference(self, client_i):
         """

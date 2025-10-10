@@ -1,0 +1,37 @@
+
+=== COMPREHENSIVE FAIRNESS METRICS SUMMARY ===
+Overall Performance:
+  Overall Accuracy: 0.6000
+  Overall Balanced Accuracy: 0.6333
+
+Fairness Metrics:
+  Accuracy Gap (Max-Min): 0.0000
+  Accuracy Std Dev: 0.0000
+  Accuracy CV: 0.0000
+  
+  Balanced Accuracy Gap: 0.0000
+  Balanced Accuracy Std Dev: 0.0000
+  Balanced Accuracy CV: 0.0000
+  
+  F1 Gap: 0.0000
+  F1 Std Dev: 0.0000
+  F1 CV: 0.0000
+
+Worst-Group Performance (Key Fairness Metric):
+  Worst-Group Balanced Accuracy: 0.6333
+  Worst-Group Accuracy: 0.6000
+  Worst-Group F1: 0.5733
+
+Best-Group Performance:
+  Best-Group Balanced Accuracy: 0.6333
+  Best-Group Accuracy: 0.6000
+  Best-Group F1: 0.5733
+
+Calibration Metrics:
+  Brier Score: 0.2052
+  ECE (Expected Calibration Error): 0.2918
+
+FST-Specific Performance:
+  FST 0: Acc=0.0000, BAcc=0.0000, F1=0.0000, AUC=0.0000 (n=0)
+  FST 1: Acc=0.0000, BAcc=0.0000, F1=0.0000, AUC=0.0000 (n=0)
+  FST 2: Acc=0.6000, BAcc=0.6333, F1=0.5733, AUC=0.7967 (n=40)
