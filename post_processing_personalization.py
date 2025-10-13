@@ -46,7 +46,7 @@ class PersonalizedModelTrainer:
         self.global_model = self._load_global_model()
         
         # Load dataset
-        self.client_dataloaders, self.client_datasets = self._load_dataset()
+        self.client_dataloaders, self.test_dataloaders, self.client_datasets = self._load_dataset()
         
         # Initialize personalized models
         self.personalized_models = {}
@@ -133,7 +133,7 @@ class PersonalizedModelTrainer:
             client_dataloaders.append(dataloader)
         
         print(f"✅ Dataset loaded: {len(client_dataloaders)} clients")
-        return client_dataloaders, client_datasets
+        return client_dataloaders, test_dataloaders, client_datasets
     
     def create_personalized_model(self, client_idx):
         """Create a personalized model for a specific client"""
@@ -259,7 +259,7 @@ class PersonalizedModelTrainer:
         return personalized_model
     
     def evaluate_personalized_model(self, client_idx, test_dataloader=None):
-        """Evaluate the personalized model on client data"""
+        """Evaluate the personalized model on client TEST data"""
         if client_idx not in self.personalized_models:
             print(f"❌ No personalized model found for client {client_idx}")
             return None
@@ -268,7 +268,7 @@ class PersonalizedModelTrainer:
         personalized_model.eval()
         
         if test_dataloader is None:
-            test_dataloader = self.client_dataloaders[client_idx]
+            test_dataloader = self.test_dataloaders[client_idx]  # Use TEST data!
         
         all_predictions = []
         all_labels = []
@@ -357,11 +357,11 @@ class PersonalizedModelTrainer:
         return comparison_results
     
     def evaluate_global_model(self, client_idx, test_dataloader=None):
-        """Evaluate the global model on client data using the correct block"""
+        """Evaluate the global model on client TEST data using the correct block"""
         self.global_model.eval()
         
         if test_dataloader is None:
-            test_dataloader = self.client_dataloaders[client_idx]
+            test_dataloader = self.test_dataloaders[client_idx]  # Use TEST data!
         
         # Use the correct block for this client (from train_chosen_blocks)
         chosen_block = self.train_chosen_blocks[client_idx]
