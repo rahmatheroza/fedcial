@@ -86,11 +86,22 @@ class PersonalizedModelTrainer:
         if isinstance(checkpoint, dict):
             if 'model_state_dict' in checkpoint:
                 fesvibs_network.load_state_dict(checkpoint['model_state_dict'])
+                # Load train_chosen_blocks if available
+                if 'train_chosen_blocks' in checkpoint:
+                    self.train_chosen_blocks = checkpoint['train_chosen_blocks']
+                    print(f"Loaded train_chosen_blocks: {self.train_chosen_blocks}")
+                else:
+                    self.train_chosen_blocks = [6, 2, 5, 4, 6, 3]
+                    print(f"Warning: train_chosen_blocks not in checkpoint, using default: {self.train_chosen_blocks}")
             else:
                 fesvibs_network.load_state_dict(checkpoint)
+                self.train_chosen_blocks = [6, 2, 5, 4, 6, 3]
+                print(f"Warning: Old checkpoint format, using default train_chosen_blocks: {self.train_chosen_blocks}")
         else:
             # If checkpoint is a model object, load its state dict
             fesvibs_network.load_state_dict(checkpoint.state_dict())
+            self.train_chosen_blocks = [6, 2, 5, 4, 6, 3]
+            print(f"Warning: Old checkpoint format (model object), using default train_chosen_blocks: {self.train_chosen_blocks}")
         
         print("✅ Global model loaded successfully")
         return fesvibs_network
@@ -346,11 +357,14 @@ class PersonalizedModelTrainer:
         return comparison_results
     
     def evaluate_global_model(self, client_idx, test_dataloader=None):
-        """Evaluate the global model on client data"""
+        """Evaluate the global model on client data using the correct block"""
         self.global_model.eval()
         
         if test_dataloader is None:
             test_dataloader = self.client_dataloaders[client_idx]
+        
+        # Use the correct block for this client (from train_chosen_blocks)
+        chosen_block = self.train_chosen_blocks[client_idx]
         
         all_predictions = []
         all_labels = []
@@ -361,9 +375,15 @@ class PersonalizedModelTrainer:
                 images = images.to(self.device)
                 labels = labels.to(self.device).reshape(-1)
                 
-                # Forward pass through global model
-                features = self.global_model.resnet50_clients[client_idx](images)
-                outputs = self.global_model.mlp_clients_tail[client_idx](features)
+                # Forward pass through global model with correct block
+                # Use the network's forward method with chosen_block parameter
+                tail_output, aux_output_s, aux_output_t, y_new = self.global_model(
+                    x=images,
+                    y=labels,
+                    chosen_block=chosen_block,
+                    client_idx=client_idx
+                )
+                outputs = tail_output
                 
                 # If outputs has more dimensions than expected, take mean across patches
                 if outputs.dim() == 3:  # [batch, patches, classes]

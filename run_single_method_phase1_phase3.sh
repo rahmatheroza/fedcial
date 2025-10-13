@@ -158,6 +158,15 @@ def validate_model(model_path, csv_file, root_dir, device_id=0):
     print(f"Loading model from: {model_path}")
     checkpoint = torch.load(model_path, map_location=device, weights_only=False)
     
+    # Extract train_chosen_blocks if available
+    if isinstance(checkpoint, dict) and 'train_chosen_blocks' in checkpoint:
+        train_chosen_blocks = checkpoint['train_chosen_blocks']
+        print(f"Loaded train_chosen_blocks: {train_chosen_blocks}")
+    else:
+        # Fallback to default if not found in checkpoint
+        train_chosen_blocks = [6, 2, 5, 4, 6, 3]
+        print(f"Warning: train_chosen_blocks not found in checkpoint, using default: {train_chosen_blocks}")
+    
     # Create network
     fesvibs_network = models.FeSVBiS(
         ViT_name='vit_base_r50_s16_224',
@@ -207,8 +216,7 @@ def validate_model(model_path, csv_file, root_dir, device_id=0):
     fesvibs_network.eval()
     client_baccs = []
     
-    # Use the same block selection as training
-    train_chosen_blocks = [6, 2, 5, 4, 6, 3]
+    # train_chosen_blocks already loaded from checkpoint above
     
     print("\n" + "="*60)
     print("VALIDATION RESULTS:")

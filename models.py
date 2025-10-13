@@ -336,8 +336,17 @@ class SplitNetwork():
                 print(f'  Worst-Group BAcc:   {worst_bacc:.4f}')
                 print(f'  Fairness Gap:       {gap:.4f}')
                 print(f'  Saving model to: {self.base_dir}/best_model.pth')
+                print(f'  Train blocks: {self.train_chosen_blocks}')
                 print(f'{"="*80}\n')
-                torch.save(self.network, os.path.join(self.base_dir, 'best_model.pth'))
+                
+                # Save model with train_chosen_blocks for reproducible inference
+                checkpoint = {
+                    'model_state_dict': self.network.state_dict(),
+                    'train_chosen_blocks': self.train_chosen_blocks,
+                    'best_epoch': self.best_epoch,
+                    'best_fairness_score': self.best_global_fairness_score
+                }
+                torch.save(checkpoint, os.path.join(self.base_dir, 'best_model.pth'))
             else:
                 print(f'Best global fairness model found at epoch {current_epoch}! (Fairness Score: {fairness_score:.4f}, skipping save for storage optimization)')
         
@@ -653,9 +662,9 @@ class SplitFeSViBS(SplitNetwork):
         whole_labels = []
         whole_preds = []
         whole_probs = []
-        self.train_chosen_blocks = [6,2,5,4,6,3]
+        # Use the blocks from the last training epoch (saved with model)
         num_b = self.train_chosen_blocks[client_i]
-        print(f"Chosen block for testing: {num_b}")
+        print(f"Chosen block for testing: {num_b} (from training)")
         self.network.eval()
         with torch.no_grad():
             for data in tqdm(self.testloaders[client_i]): 
@@ -701,9 +710,9 @@ class SplitFeSViBS(SplitNetwork):
         whole_labels = []
         whole_preds = []
         whole_probs = []
-        self.train_chosen_blocks = [6,2,5,4,6,3]
+        # Use the blocks from the last training epoch (saved with model)
         num_b = self.train_chosen_blocks[client_i]
-        print(f"Chosen block for testing: {num_b}")
+        print(f"Chosen block for testing: {num_b} (from training)")
         self.network.eval()
         with torch.no_grad():
             for data in tqdm(self.testloaders[client_i]): 
