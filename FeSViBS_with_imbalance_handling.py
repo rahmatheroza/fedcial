@@ -266,6 +266,17 @@ def fesvibs(args):
 
 if __name__ == "__main__":
 
+    # Helper function to parse boolean arguments correctly
+    def str2bool(v):
+        if isinstance(v, bool):
+            return v
+        if v.lower() in ('yes', 'true', 't', 'y', '1'):
+            return True
+        elif v.lower() in ('no', 'false', 'f', 'n', '0'):
+            return False
+        else:
+            raise argparse.ArgumentTypeError('Boolean value expected.')
+
     parser = argparse.ArgumentParser(description='Run FeSViBS Experiments with Class Imbalance Handling')
     parser.add_argument('--dataset_name', type=str, choices=['HAM', 'bloodmnist', 'isic2019', 'other'], help='Dataset Name')
     parser.add_argument('--input_size',  type=int, default= 224, help='Input size --> (input_size, input_size), default : 224')
@@ -275,8 +286,8 @@ if __name__ == "__main__":
     parser.add_argument('--final_block',  type=int, default= 6, help='Final Block, default : 6')
     parser.add_argument('--num_clients',  type=int, default= 6, help='Number of Clients, default : 6')
     parser.add_argument('--model_name', type=str, default= 'vit_base_r50_s16_224', help='Model name from timm library, default: vit_base_r50_s16_224')
-    parser.add_argument('--pretrained', type=bool, default= False, help='Pretrained weights flag, default: False')
-    parser.add_argument('--fesvibs_arg', type=bool, default= False, help='Flag to indicate whether SViBS or FeSViBS, default: False')
+    parser.add_argument('--pretrained', type=str2bool, default= False, help='Pretrained weights flag, default: False')
+    parser.add_argument('--fesvibs_arg', type=str2bool, default= False, help='Flag to indicate whether SViBS or FeSViBS, default: False')
     parser.add_argument('--batch_size',  type=int, default= 32, help='Batch size, default : 32')
     parser.add_argument('--Epochs',  type=int, default= 200, help='Number of Epochs, default : 200')
     parser.add_argument('--opt_name', type=str, choices=['Adam'], default = 'Adam', help='Optimizer name, only ADAM optimizer is available')
@@ -286,7 +297,7 @@ if __name__ == "__main__":
     parser.add_argument('--base_dir', type=str, default= None, help='')
     parser.add_argument('--root_dir', type=str, default= None, help='')
     parser.add_argument('--csv_file_path', type=str, default=None, help='')
-    parser.add_argument('--DP', type=bool, default= False, help='Differential Privacy , default: False')
+    parser.add_argument('--DP', type=str2bool, default= False, help='Differential Privacy , default: False')
     parser.add_argument('--epsilon',  type=float, default= 0, help='Epsilon Value for differential privacy')
     parser.add_argument('--delta',  type=float, default= 0.00001, help='Delta Value for differential privacy')
     parser.add_argument('--resnet_dropout',  type=float, default= 0.5, help='ResNet Dropout, Default: 0.5')
@@ -294,16 +305,16 @@ if __name__ == "__main__":
     parser.add_argument('--alpha',  type=float, default= 0, help='Weight of the reg loss, Default: 0')
     parser.add_argument('--dev_id',  type=int, default= 0, help='dev_id, default: 0')
     parser.add_argument('--save_dir', type=str, default= '.', help='Path to the directory where the model will be saved.')
-    parser.add_argument('--segmentation', type=bool, default= False, help='Healthy skin segmentation with YCbCr algorithm , default: False')
+    parser.add_argument('--segmentation', type=str2bool, default= False, help='Healthy skin segmentation with YCbCr algorithm , default: False')
     parser.add_argument('--prop_type', type=str, choices=['dann', 'circle', 'fedcial'], default = 'fedcial', help='Type of the proposed idea')
-    parser.add_argument('--noaugmentation', type=bool, default= False, help='No data augmentation, default: False')
-    parser.add_argument('--fed_domain', type=bool, default= False, help='No domain federation, default: False')
-    parser.add_argument('--use_data_driven_fst', type=bool, default= False, help='Use data-driven FST assignment instead of hardcoded, default: False')
-    parser.add_argument('--track_fairness_metrics', type=bool, default= True, help='Track fairness metrics across FST categories, default: True')
-    parser.add_argument('--use_comprehensive_fairness', type=bool, default= False, help='Use comprehensive fairness metrics with advanced analysis, default: False')
-    parser.add_argument('--save_fairness_plots', type=bool, default= False, help='Save fairness visualization plots, default: False')
+    parser.add_argument('--noaugmentation', type=str2bool, default= False, help='No data augmentation, default: False')
+    parser.add_argument('--fed_domain', type=str2bool, default= False, help='No domain federation, default: False')
+    parser.add_argument('--use_data_driven_fst', type=str2bool, default= False, help='Use data-driven FST assignment instead of hardcoded, default: False')
+    parser.add_argument('--track_fairness_metrics', type=str2bool, default= True, help='Track fairness metrics across FST categories, default: True')
+    parser.add_argument('--use_comprehensive_fairness', type=str2bool, default= False, help='Use comprehensive fairness metrics with advanced analysis, default: False')
+    parser.add_argument('--save_fairness_plots', type=str2bool, default= False, help='Save fairness visualization plots, default: False')
     parser.add_argument('--fold', type=int, default= None, help='Cross-validation fold number')
-    parser.add_argument('--skip_model_saving', type=bool, default= False, help='Skip saving model checkpoints to save storage, default: False')
+    parser.add_argument('--skip_model_saving', type=str2bool, default=False, help='Skip saving model checkpoints to save storage, default: False')
     
     # NEW: Class imbalance handling arguments
     parser.add_argument('--loss_type', type=str, default=None, 
