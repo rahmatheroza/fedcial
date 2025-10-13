@@ -24,7 +24,7 @@ LOSS_TYPE="weighted_ce"
 LOSS_PARAMS=""  # No extra params needed for weighted_ce
 SAMPLING_STRATEGY="weighted"
 BASE_DIR="/home/rh22708/m5/exp/single_method_test"
-PHASE1_EPOCHS=1
+PHASE1_EPOCHS=5
 PHASE3_EPOCHS=1
 GPU_ID=0
 
